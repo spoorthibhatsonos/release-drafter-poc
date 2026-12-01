@@ -19,13 +19,3 @@ jobs:
           commitish: main
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      - name: Draft with escapes
-        uses: release-drafter/release-drafter@978bb0b30c5ee8cdd332ced253758157150d43f0 # v7.10.0
-        with:
-          config-name: escape-on.yml
-          version: 9.9.2
-          tag: escape-test-on-9.9.2
-          name: escape-test-on
-          commitish: main
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
