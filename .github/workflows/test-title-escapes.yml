@@ -10,6 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Draft without escapes
+        id: off
         uses: release-drafter/release-drafter@978bb0b30c5ee8cdd332ced253758157150d43f0 # v7.10.0
         with:
           config-name: escape-off.yml
@@ -19,3 +20,22 @@ jobs:
           commitish: main
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      - name: Show without
+        env:
+          BODY: ${{ steps.off.outputs.body }}
+        run: printf 'OFF-BODY-START\n%s\nOFF-BODY-END\n' "$BODY"
+      - name: Draft with escapes
+        id: on
+        uses: release-drafter/release-drafter@978bb0b30c5ee8cdd332ced253758157150d43f0 # v7.10.0
+        with:
+          config-name: escape-on.yml
+          version: 9.9.2
+          tag: escape-test-on-9.9.2
+          name: escape-test-on
+          commitish: main
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Show with
+        env:
+          BODY: ${{ steps.on.outputs.body }}
+        run: printf 'ON-BODY-START\n%s\nON-BODY-END\n' "$BODY"
