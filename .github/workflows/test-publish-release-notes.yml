@@ -1,0 +1,142 @@
+name: Test publish release notes (mirrors action-deploy-test-java publish jobs)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+      tag-prefix:
+        required: false
+        type: string
+        default: "cloud-settings-"
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-release:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      published: ${{ steps.resolve.outputs.published }}
+    steps:
+      - name: Resolve the deployed sha and check whether the release is already published
+        id: resolve
+        uses: actions/github-script@v7
+        env:
+          TAG: ${{ inputs.tag-prefix }}${{ inputs.version }}
+        with:
+          script: |
+            const tag = process.env.TAG;
+            const { owner, repo } = context.repo;
+            let sha;
+            try {
+              ({ data: { sha } } = await github.rest.repos.getCommit({ owner, repo, ref: `refs/tags/${tag}` }));
+            } catch (err) {
+              if (err.status === 404 || err.status === 422) {
+                core.setFailed(`tag '${tag}' not found -- check image-version and tag-prefix`);
+                return;
+              }
+              throw err;
+            }
+            let published = "false";
+            try {
+              const { data } = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+              published = data.draft ? "false" : "true";
+            } catch (err) {
+              if (err.status !== 404) throw err;
+            }
+            core.setOutput("sha", sha);
+            core.setOutput("published", published);
+
+  pin-draft:
+    needs: [resolve-release]
+    if: ${{ needs.resolve-release.outputs.published == 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update draft release
+        id: drafter
+        uses: release-drafter/release-drafter@34d80673e067bdc0c24568d3af899c216adcfaa9 # v7.7.0
+        with:
+          version: ${{ inputs.version }}
+          tag: ${{ inputs.tag-prefix }}${{ inputs.version }}
+          name: "POC ${{ inputs.version }}"
+          commitish: ${{ needs.resolve-release.outputs.sha }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Show draft body
+        env:
+          BODY: ${{ steps.drafter.outputs.body }}
+        run: |
+          echo "----- DRAFT BODY -----"; echo "$BODY"
+
+  finalize-release:
+    needs: [resolve-release, pin-draft]
+    if: ${{ !cancelled() && needs.pin-draft.result == 'success' }}
+    runs-on: ubuntu-latest
+    outputs:
+      newer-version: ${{ steps.check-newer.outputs.value }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify the release still points at the deployed sha
+        uses: actions/github-script@v7
+        env:
+          TAG: ${{ inputs.tag-prefix }}${{ inputs.version }}
+          EXPECTED_SHA: ${{ needs.resolve-release.outputs.sha }}
+        with:
+          script: |
+            const tag = process.env.TAG;
+            const expected = process.env.EXPECTED_SHA;
+            const gql = await github.graphql(`
+              query($owner: String!, $repo: String!, $tag: String!) {
+                repository(owner: $owner, name: $repo) {
+                  release(tagName: $tag) { databaseId }
+                }
+              }
+            `, { owner: context.repo.owner, repo: context.repo.repo, tag });
+            const releaseId = gql.repository.release?.databaseId;
+            if (!releaseId) {
+              core.setFailed(`no release found for tag '${tag}'`);
+              return;
+            }
+            const { data } = await github.rest.repos.getRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              release_id: releaseId,
+            });
+            if (data.target_commitish !== expected) {
+              core.setFailed(`release ${tag} now points at ${data.target_commitish}, not the deployed sha ${expected} -- another draft update raced with this publish. Not promoting.`);
+            }
+      - name: Promote release to latest
+        uses: ./.github/actions/promote-release-to-latest
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          tag: ${{ inputs.tag-prefix }}${{ inputs.version }}
+      - name: Check for a newer tag already published
+        id: check-newer
+        uses: actions/github-script@v7
+        env:
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+          CURRENT_VERSION: ${{ inputs.version }}
+        with:
+          script: |
+            const prefix = process.env.TAG_PREFIX;
+            const current = process.env.CURRENT_VERSION;
+            // Newest commit first, so old tags that merely sort higher (e.g. 999.x) can't win.
+            // The query matches anywhere in the name, so filter on prefix.
+            const { repository } = await github.graphql(
+              `query($owner: String!, $name: String!, $q: String!) {
+                repository(owner: $owner, name: $name) {
+                  refs(refPrefix: "refs/tags/", query: $q, first: 100,
+                       orderBy: {field: TAG_COMMIT_DATE, direction: DESC}) {
+                    nodes { name }
+                  }
+                }
+              }`,
+              { owner: context.repo.owner, name: context.repo.repo, q: prefix },
+            );
+            const newest = repository.refs.nodes.map((n) => n.name).find((n) => n.startsWith(prefix));
+            core.setOutput("value", newest && newest !== `${prefix}${current}` ? newest.slice(prefix.length) : "");
+      - name: Show result
+        run: echo "newer-version=[${{ steps.check-newer.outputs.value }}]"
